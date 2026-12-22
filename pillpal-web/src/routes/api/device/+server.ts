@@ -80,5 +80,48 @@ export async function POST({ request }) {
 		return json({ ok: true, schedule, next_dose: nextDose });
 	}
 
+	if (body.action === 'reset_cycle') {
+		const patchRes = await fetch(`${base}.json`, {
+			method: 'PATCH',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				current_slot: 1,
+				command: 'idle',
+				last_confirmed: '',
+				cycle_started: new Date().toISOString()
+			})
+		});
+		if (!patchRes.ok) return json({ error: 'Failed to reset cycle' }, { status: 500 });
+
+		await fetch(`${base}/logs.json`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				timestamp: new Date().toISOString(),
+				source: 'Cycle',
+				message: 'Refilled and reset cycle to slot 1/14'
+			})
+		});
+
+		return json({ ok: true, current_slot: 1 });
+	}
+
+	if (body.action === 'save_slot_note') {
+		const slot = Number(body.slot);
+		if (!slot || slot < 1 || slot > 14) {
+			return json({ error: 'Valid slot (1-14) required' }, { status: 400 });
+		}
+		const note = String(body.note ?? '').trim().slice(0, 60);
+
+		const patchRes = await fetch(`${base}/slot_notes.json`, {
+			method: 'PATCH',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ [String(slot)]: note })
+		});
+		if (!patchRes.ok) return json({ error: 'Failed to save note' }, { status: 500 });
+
+		return json({ ok: true, slot, note });
+	}
+
 	return json({ error: 'Invalid action' }, { status: 400 });
 }

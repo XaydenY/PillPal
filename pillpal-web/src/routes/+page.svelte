@@ -3,6 +3,7 @@
 
 	const TOTAL_SLOTS = 14;
 	const SLOTS = Array.from({ length: TOTAL_SLOTS }, (_, i) => i + 1);
+	const MISSED_THRESHOLD_MS = 30 * 60 * 1000;
 
 	let devices = $state([]);
 	let activeCode = $state('');
@@ -14,14 +15,19 @@
 	let command = $state('idle');
 	let nextDose = $state('--');
 	let lastConfirmed = $state('');
+	let cycleStarted = $state('');
 	let scheduleEnabled = $state(false);
 	let scheduleTimes = $state(['08:00', '20:00']);
 	let newTimeInput = $state('12:00');
+	let slotNotes = $state({});
+	let editingSlot = $state(null);
+	let editingNoteValue = $state('');
 	let logs = $state([]);
 
 	let statusMsg = $state('');
 	let errorMsg = $state('');
 	let busy = $state(false);
+	let resetting = $state(false);
 	let savingSchedule = $state(false);
 	let lastSynced = $state('');
 	let activeTab = $state('overview');
@@ -74,6 +80,11 @@
 			command = data.command ?? 'idle';
 			nextDose = data.next_dose ?? 'Manual';
 			lastConfirmed = data.last_confirmed ?? '';
+			cycleStarted = data.cycle_started ?? '';
+
+			if (data.slot_notes && typeof data.slot_notes === 'object' && editingSlot === null) {
+				slotNotes = data.slot_notes;
+			}
 
 			if (data.schedule && !savingSchedule) {
 				scheduleEnabled = Boolean(data.schedule.enabled);
@@ -86,7 +97,7 @@
 				logs = Object.entries(data.logs)
 					.map(([id, entry]) => ({ id, ...entry }))
 					.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
-					.slice(0, 50);
+					.slice(0, 60);
 			} else {
 				logs = [];
 			}
@@ -128,6 +139,7 @@
 		activeCode = code;
 		errorMsg = '';
 		statusMsg = '';
+		editingSlot = null;
 		persistDevices();
 		startPolling();
 	}
@@ -144,6 +156,8 @@
 			clearInterval(pollTimer);
 			currentSlot = null;
 			lastConfirmed = '';
+			cycleStarted = '';
+			slotNotes = {};
 			logs = [];
 		}
 	}
@@ -172,6 +186,54 @@
 			statusMsg = '';
 		} finally {
 			busy = false;
+		}
+	}
+
+	async function resetCycle() {
+		if (!activeCode || resetting) return;
+		resetting = true;
+		statusMsg = '';
+		errorMsg = '';
+		try {
+			const res = await fetch('/api/device', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ code: activeCode, action: 'reset_cycle' })
+			});
+			const data = await res.json();
+			if (!res.ok) {
+				errorMsg = data.error || 'Failed to reset cycle.';
+			} else {
+				currentSlot = 1;
+				lastConfirmed = '';
+				statusMsg = 'Cycle reset to slot 1/14. Ready for a fresh refill.';
+				await fetchStatus();
+			}
+		} catch {
+			errorMsg = 'Network error resetting cycle.';
+		} finally {
+			resetting = false;
+		}
+	}
+
+	function startEditNote(slot) {
+		editingSlot = slot;
+		editingNoteValue = slotNotes[String(slot)] ?? '';
+	}
+
+	async function saveSlotNote(slot) {
+		if (!activeCode) return;
+		const note = editingNoteValue.trim();
+		slotNotes = { ...slotNotes, [String(slot)]: note };
+		editingSlot = null;
+		try {
+			await fetch('/api/device', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ code: activeCode, action: 'save_slot_note', slot, note })
+			});
+		} catch {
+			errorMsg = 'Could not save medication note.';
 		}
 	}
 
@@ -214,6 +276,28 @@
 		}
 	}
 
+	function exportCsv() {
+		const header = ['Box', 'Day', 'Scheduled Time', 'Medication / Note', 'Status', 'Confirmed At'];
+		const lines = doseRows.map((r) => [
+			`#${r.slot}`,
+			`"${r.dayLabel}"`,
+			`"${r.scheduledTime}"`,
+			`"${(r.note || '').replace(/"/g, '""')}"`,
+			r.status,
+			`"${r.confirmedAt}"`
+		].join(','));
+		const csv = [header.join(','), ...lines].join('\n');
+		const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+		const url = URL.createObjectURL(blob);
+		const link = document.createElement('a');
+		link.href = url;
+		link.download = `pillpal-${activeCode.toLowerCase()}-dose-sheet.csv`;
+		document.body.appendChild(link);
+		link.click();
+		document.body.removeChild(link);
+		URL.revokeObjectURL(url);
+	}
+
 	function formatTime(iso) {
 		if (!iso) return 'Not yet';
 		return new Date(iso).toLocaleString([], {
@@ -245,8 +329,34 @@
 		if (source === 'Confirmed') return 'bg-emerald-100 text-emerald-700';
 		if (source === 'Portal') return 'bg-orange-100 text-orange-700';
 		if (source === 'Schedule') return 'bg-teal-100 text-teal-700';
+		if (source === 'Cycle') return 'bg-indigo-100 text-indigo-700';
 		return 'bg-slate-200 text-slate-700';
 	}
+
+	let cycleLogs = $derived.by(() => {
+		if (!cycleStarted) return logs;
+		const cutoff = new Date(cycleStarted).getTime();
+		return logs.filter((entry) => new Date(entry.timestamp).getTime() >= cutoff);
+	});
+
+	let missedDoseAlert = $derived.by(() => {
+		if (!currentSlot) return false;
+		const activeConfirmed = cycleLogs.some(
+			(entry) =>
+				entry.source === 'Confirmed' &&
+				typeof entry.message === 'string' &&
+				new RegExp(`Slot\\s+${currentSlot}\\b`, 'i').test(entry.message)
+		);
+		if (activeConfirmed) return false;
+		const latestDispense = cycleLogs.find(
+			(entry) =>
+				(entry.source === 'Schedule' || entry.source === 'Portal') &&
+				typeof entry.message === 'string' &&
+				new RegExp(`slot\\s+${currentSlot}/${TOTAL_SLOTS}`, 'i').test(entry.message)
+		);
+		if (!latestDispense) return false;
+		return Date.now() - new Date(latestDispense.timestamp).getTime() >= MISSED_THRESHOLD_MS;
+	});
 
 	let doseRows = $derived.by(() => {
 		const activeTimes = scheduleTimes.length > 0 ? [...scheduleTimes].sort() : [];
@@ -258,7 +368,7 @@
 			const dayOffset = Math.floor((slot - activeSlotNum) / perDay);
 			const timeIndex = ((slot - 1) % perDay + perDay) % perDay;
 			const targetDate = new Date(today);
-			targetDate.setDate(today.getDate() + (slot >= activeSlotNum ? Math.floor((slot - activeSlotNum) / perDay) : dayOffset));
+			targetDate.setDate(today.getDate() + dayOffset);
 
 			const dayLabel = targetDate.toLocaleDateString([], {
 				weekday: 'short',
@@ -268,14 +378,14 @@
 
 			const scheduledTime = activeTimes.length > 0 ? formatShortTime(activeTimes[timeIndex]) : 'Manual';
 
-			const confirmLog = logs.find(
+			const confirmLog = cycleLogs.find(
 				(entry) =>
 					entry.source === 'Confirmed' &&
 					typeof entry.message === 'string' &&
 					new RegExp(`Slot\\s+${slot}\\b`, 'i').test(entry.message)
 			);
 
-			const dispenseLog = logs.find(
+			const dispenseLog = cycleLogs.find(
 				(entry) =>
 					(entry.source === 'Schedule' || entry.source === 'Portal') &&
 					typeof entry.message === 'string' &&
@@ -295,9 +405,9 @@
 				slot,
 				dayLabel,
 				scheduledTime,
+				note: slotNotes[String(slot)] ?? '',
 				status,
-				confirmedAt: confirmLog ? formatTime(confirmLog.timestamp) : '—',
-				dispensedAt: dispenseLog ? formatTime(dispenseLog.timestamp) : '—'
+				confirmedAt: confirmLog ? formatTime(confirmLog.timestamp) : '—'
 			};
 		});
 	});
@@ -306,17 +416,19 @@
 </script>
 
 <div class="min-h-screen bg-gradient-to-br from-slate-50 via-teal-50/40 to-orange-50/30 text-slate-800 flex flex-col">
-	<header class="sticky top-0 z-20 bg-white/80 backdrop-blur border-b border-slate-200/80">
-		<div class="max-w-5xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between">
+	<header class="sticky top-0 z-20 bg-white/85 backdrop-blur border-b border-slate-200/80">
+		<div class="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between">
 			<div class="flex items-center gap-3">
-				<div class="w-10 h-10 rounded-xl bg-teal-600 text-white flex items-center justify-center shadow-md shadow-teal-600/20">
-					<svg class="w-6 h-6" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
-						<path stroke-linecap="round" stroke-linejoin="round" d="M12 3v18m9-9H3m15.364 6.364l-12.728-12.728m12.728 0L5.636 18.364" />
-					</svg>
-				</div>
+				<svg viewBox="0 0 64 64" class="w-10 h-10 shrink-0" aria-label="PillPal logo">
+					<path d="M24 20 V14 A8 8 0 0 1 40 14 V24" fill="none" stroke="#0d9488" stroke-width="6.5" stroke-linecap="round" />
+					<path d="M24 24 H14 A8 8 0 0 0 14 40 H24" fill="none" stroke="#0d9488" stroke-width="6.5" stroke-linecap="round" />
+					<path d="M24 40 V50 A8 8 0 0 0 40 50 V40" fill="none" stroke="#0d9488" stroke-width="6.5" stroke-linecap="round" />
+					<path d="M40 24 H50 A8 8 0 0 1 50 40 H40" fill="none" stroke="#f97316" stroke-width="6.5" stroke-linecap="round" />
+					<path d="M32 39 C27 35 24 32 24 28.5 C24 26 26 24 28.5 24 C30.2 24 31.5 24.9 32 26.2 C32.5 24.9 33.8 24 35.5 24 C38 24 40 26 40 28.5 C40 32 37 35 32 39 Z" fill="#0d9488" opacity="0.2" />
+				</svg>
 				<div>
-					<h1 class="text-xl font-extrabold tracking-tight text-slate-900 leading-none">PillPal</h1>
-					<p class="text-xs font-medium text-slate-500">Multi-Device Care Portal</p>
+					<h1 class="text-xl font-extrabold tracking-tight text-teal-800 leading-none">PillPal</h1>
+					<p class="text-[11px] font-medium text-slate-500">Connected Care. Confirmed.</p>
 				</div>
 			</div>
 
@@ -332,18 +444,21 @@
 		</div>
 	</header>
 
-	<main class="flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 py-8">
+	<main class="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-8">
 		{#if devices.length === 0}
 			<div class="max-w-md mx-auto bg-white rounded-3xl border border-slate-200/80 shadow-xl shadow-slate-200/50 p-8 text-center space-y-5 mt-8">
-				<div class="w-16 h-16 mx-auto rounded-2xl bg-orange-100 text-orange-600 flex items-center justify-center">
-					<svg class="w-8 h-8" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
-						<path stroke-linecap="round" stroke-linejoin="round" d="M12 4.5v15m7.5-7.5h-15" />
+				<div class="w-20 h-20 mx-auto rounded-2xl bg-teal-50 border border-teal-100 flex items-center justify-center">
+					<svg viewBox="0 0 64 64" class="w-14 h-14">
+						<path d="M24 20 V14 A8 8 0 0 1 40 14 V24" fill="none" stroke="#0d9488" stroke-width="6.5" stroke-linecap="round" />
+						<path d="M24 24 H14 A8 8 0 0 0 14 40 H24" fill="none" stroke="#0d9488" stroke-width="6.5" stroke-linecap="round" />
+						<path d="M24 40 V50 A8 8 0 0 0 40 50 V40" fill="none" stroke="#0d9488" stroke-width="6.5" stroke-linecap="round" />
+						<path d="M40 24 H50 A8 8 0 0 1 50 40 H40" fill="none" stroke="#f97316" stroke-width="6.5" stroke-linecap="round" />
 					</svg>
 				</div>
 				<div class="space-y-2">
 					<h2 class="text-2xl font-extrabold text-slate-900">Manage all your PillPal boxes</h2>
 					<p class="text-sm text-slate-500">
-						Add one or multiple PillPal device codes to automate daily schedules, track orange-button dose confirmations, and trigger remote dispenses from one portal.
+						Add one or multiple PillPal device codes to automate daily schedules, track orange-button dose confirmations, export CSV reports, and trigger remote dispenses from one portal.
 					</p>
 				</div>
 				<button
@@ -355,7 +470,7 @@
 			</div>
 		{:else}
 			<div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
-				<aside class="lg:col-span-4 space-y-4">
+				<aside class="lg:col-span-3 space-y-4">
 					<div class="bg-white rounded-3xl border border-slate-200/80 shadow-sm p-4 space-y-3">
 						<div class="flex items-center justify-between px-1">
 							<h2 class="text-xs font-bold uppercase tracking-wider text-slate-400">
@@ -401,12 +516,29 @@
 					<div class="bg-slate-900 text-white rounded-3xl p-5 space-y-2 shadow-lg">
 						<p class="text-xs font-bold uppercase tracking-wider text-orange-400">How It Works</p>
 						<p class="text-sm font-medium text-slate-200 leading-relaxed">
-							PillPal dispenses automatically on your saved schedule. Pressing the physical orange button logs confirmation that the dose was taken.
+							PillPal dispenses automatically on schedule. Pressing the orange button logs confirmation that the dose was taken.
 						</p>
 					</div>
 				</aside>
 
-				<section class="lg:col-span-8 space-y-5">
+				<section class="lg:col-span-9 space-y-5">
+					{#if missedDoseAlert}
+						<div class="rounded-2xl bg-red-50 border-2 border-red-300 px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 shadow-sm">
+							<div class="flex items-center gap-3">
+								<span class="w-3 h-3 rounded-full bg-red-500 animate-ping"></span>
+								<p class="text-sm font-bold text-red-800">
+									Missed dose alert: Slot #{currentSlot} has not been confirmed for over 30 minutes.
+								</p>
+							</div>
+							<button
+								onclick={() => (activeTab = 'logs')}
+								class="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-bold cursor-pointer"
+							>
+								Check Logs
+							</button>
+						</div>
+					{/if}
+
 					<div class="bg-white rounded-3xl border border-slate-200/80 shadow-xl shadow-slate-200/40 p-6 space-y-6">
 						<div class="flex flex-wrap items-center justify-between gap-3">
 							<div>
@@ -568,7 +700,7 @@
 								</button>
 							</div>
 						{:else}
-							<div class="space-y-2.5 max-h-80 overflow-y-auto pr-1">
+							<div class="space-y-2.5 max-h-96 overflow-y-auto pr-1">
 								{#each logs as entry (entry.id)}
 									<div class="flex items-start justify-between gap-3 p-3.5 rounded-2xl bg-slate-50 border border-slate-100">
 										<div class="space-y-0.5">
@@ -590,14 +722,29 @@
 
 					{#if activeTab === 'overview'}
 						<div class="bg-white rounded-3xl border border-slate-200/80 shadow-xl shadow-slate-200/40 overflow-hidden">
-							<div class="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+							<div class="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
 								<div>
 									<h3 class="text-lg font-extrabold text-slate-900">14-Box Dose Sheet</h3>
-									<p class="text-xs text-slate-500">Live confirmation tracking by box, day, and scheduled time.</p>
+									<p class="text-xs text-slate-500">Click any medication cell to add labels. Track confirmations live.</p>
 								</div>
-								<span class="text-xs font-bold px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
-									{doseRows.filter((r) => r.status === 'Taken').length} / {TOTAL_SLOTS} Taken
-								</span>
+								<div class="flex flex-wrap items-center gap-2">
+									<span class="text-xs font-bold px-2.5 py-1.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
+										{doseRows.filter((r) => r.status === 'Taken').length} / {TOTAL_SLOTS} Taken
+									</span>
+									<button
+										onclick={exportCsv}
+										class="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition cursor-pointer"
+									>
+										Export CSV
+									</button>
+									<button
+										onclick={resetCycle}
+										disabled={resetting}
+										class="px-3 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-700 disabled:opacity-60 text-white text-xs font-bold transition cursor-pointer"
+									>
+										{resetting ? 'Resetting...' : 'Refill / Reset'}
+									</button>
+								</div>
 							</div>
 
 							<div class="overflow-x-auto">
@@ -607,6 +754,7 @@
 											<th class="py-3 px-4 font-bold border-r border-slate-200/70">Box</th>
 											<th class="py-3 px-4 font-bold border-r border-slate-200/70">Day</th>
 											<th class="py-3 px-4 font-bold border-r border-slate-200/70">Time</th>
+											<th class="py-3 px-4 font-bold border-r border-slate-200/70">Medication / Note</th>
 											<th class="py-3 px-4 font-bold border-r border-slate-200/70">Status</th>
 											<th class="py-3 px-4 font-bold">Confirmed At</th>
 										</tr>
@@ -622,6 +770,37 @@
 												</td>
 												<td class="py-2.5 px-4 font-mono text-slate-700 border-r border-slate-200/70 whitespace-nowrap">
 													{row.scheduledTime}
+												</td>
+												<td class="py-2 px-4 border-r border-slate-200/70 min-w-[180px]">
+													{#if editingSlot === row.slot}
+														<form
+															onsubmit={(e) => {
+																e.preventDefault();
+																saveSlotNote(row.slot);
+															}}
+															class="flex items-center gap-1.5"
+														>
+															<input
+																type="text"
+																bind:value={editingNoteValue}
+																placeholder="e.g. Vitamin D 1000 IU"
+																class="flex-1 px-2.5 py-1 rounded-md border border-teal-400 text-xs bg-white focus:outline-none focus:ring-2 focus:ring-teal-500"
+															/>
+															<button
+																type="submit"
+																class="px-2 py-1 rounded-md bg-teal-600 text-white text-xs font-bold cursor-pointer"
+															>
+																Save
+															</button>
+														</form>
+													{:else}
+														<button
+															onclick={() => startEditNote(row.slot)}
+															class="w-full text-left text-xs px-1.5 py-1 rounded hover:bg-slate-200/60 transition cursor-pointer {row.note ? 'text-slate-800 font-medium' : 'text-slate-400 italic'}"
+														>
+															{row.note || 'Add label...'}
+														</button>
+													{/if}
 												</td>
 												<td class="py-2.5 px-4 border-r border-slate-200/70">
 													{#if row.status === 'Taken'}
