@@ -428,7 +428,6 @@
 				</svg>
 				<div>
 					<h1 class="text-xl font-extrabold tracking-tight text-teal-800 leading-none">PillPal</h1>
-					<p class="text-[11px] font-medium text-slate-500">Connected Care. Confirmed.</p>
 				</div>
 			</div>
 
